@@ -1,0 +1,1187 @@
+openapi: 3.0.3
+info:
+  title: Medikita API
+  version: 1.0.0
+  description: |
+    REST API pendaftaran pasien rawat jalan: registrasi, booking jadwal dokter,
+    nomor antrian, dan rekam medis.
+
+    **Amplop response.** Semua endpoint membalas bentuk yang sama:
+
+    ```json
+    { "success": true, "message": "...", "data": {}, "meta": null }
+    ```
+
+    Saat gagal, `success` bernilai `false` dan `errors[]` berisi kode bisnis
+    (`QUOTA_FULL`, `DUPLICATE_BOOKING`, ...) yang bisa dipakai klien untuk
+    menentukan pesan ke pengguna tanpa mem-parsing kalimat.
+
+    **Autentikasi.** Login menghasilkan `accessToken` (umur pendek) dan
+    `refreshToken`. Kirim `Authorization: Bearer <accessToken>` pada endpoint
+    yang butuh login. Refresh token hanya berlaku di `POST /auth/refresh`.
+
+    **Akun demo** (tersedia kalau `DB_SEED_DEMO=true`), password `Demo12345!`:
+    `admin@demo.id`, `dokter@demo.id`, `pasien@demo.id`.
+  contact:
+    name: Auldy Ansah
+    url: https://github.com/aulansah/medikita-api
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Lokal
+  - url: /
+    description: Host yang sedang diakses
+
+tags:
+  - name: Health
+    description: Liveness dan readiness untuk Docker/Kubernetes
+  - name: Auth
+    description: Registrasi pasien, login, refresh token, profil sendiri
+  - name: Master
+    description: Poliklinik, dokter, jadwal praktik, obat
+  - name: Appointment
+    description: Booking, antrian, check-in, status kunjungan
+  - name: Medical Record
+    description: Rekam medis dan resep
+  - name: Admin
+    description: Endpoint petugas dan pengelolaan data acuan
+
+security:
+  - bearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: Selalu 200 selama proses hidup. Tidak menyentuh database.
+      security: []
+      responses:
+        "200":
+          description: Aplikasi hidup
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Mengecek koneksi PostgreSQL dan Redis. 503 kalau salah satu mati.
+      security: []
+      responses:
+        "200":
+          description: Siap menerima trafik
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+        "503":
+          description: Dependensi belum siap
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Registrasi pasien baru
+      description: Membuat akun user dan profil pasien dalam satu transaksi.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Akun dibuat, token langsung diterbitkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TokenResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409":
+          description: Email atau NIK sudah terdaftar
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Login
+      description: |
+        Berlaku untuk semua role. Email yang tidak terdaftar dan password yang salah
+        menghasilkan pesan yang identik, supaya tidak bisa dipakai menebak email terdaftar.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Token diterbitkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TokenResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Tukar refresh token dengan pasangan token baru
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200":
+          description: Token baru
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TokenResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/me:
+    get:
+      tags: [Auth]
+      summary: Profil user yang sedang login
+      description: Isinya menyesuaikan role; pasien mendapat NIK dan tanggal lahir, dokter mendapat poliklinik.
+      responses:
+        "200":
+          description: Profil
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/MeResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [Auth]
+      summary: Ubah profil pasien sendiri
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, phone]
+              properties:
+                name: { type: string, maxLength: 100, example: Budi Santoso }
+                phone: { type: string, minLength: 8, maxLength: 20, example: "081200000001" }
+                address: { type: string, maxLength: 255 }
+      responses:
+        "200":
+          description: Profil diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/MeResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/polyclinics:
+    get:
+      tags: [Master]
+      summary: Daftar poliklinik
+      description: Hasilnya di-cache di Redis dan dibersihkan setiap data acuan berubah.
+      responses:
+        "200":
+          description: Daftar poliklinik
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Polyclinic" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/doctors:
+    get:
+      tags: [Master]
+      summary: Daftar dokter aktif
+      parameters:
+        - { in: query, name: polyclinicId, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar dokter berhalaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Doctor" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/doctors/{doctorId}:
+    get:
+      tags: [Master]
+      summary: Detail dokter
+      parameters:
+        - $ref: "#/components/parameters/DoctorId"
+      responses:
+        "200":
+          description: Detail dokter
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Doctor" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/doctors/{doctorId}/schedules:
+    get:
+      tags: [Master]
+      summary: Jadwal dokter beserta sisa kuota pada satu tanggal
+      description: |
+        Dipakai app pasien sebelum booking. `remainingQuota` dihitung dari kuota jadwal
+        dikurangi booking aktif (semua status kecuali `CANCELLED`) pada tanggal itu.
+      parameters:
+        - $ref: "#/components/parameters/DoctorId"
+        - in: query
+          name: date
+          description: Tanggal `yyyy-MM-dd`; default hari ini.
+          schema: { type: string, format: date, example: "2026-11-25" }
+      responses:
+        "200":
+          description: Ketersediaan jadwal
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Availability" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/medicines:
+    get:
+      tags: [Master]
+      summary: Cari obat (dokter dan admin)
+      parameters:
+        - { in: query, name: q, description: Kata kunci nama atau kode obat, schema: { type: string } }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar obat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Medicine" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/appointments:
+    post:
+      tags: [Appointment]
+      summary: Booking jadwal (pasien)
+      description: |
+        Kuota dan nomor antrian dihitung di dalam satu transaksi dengan baris jadwal
+        dikunci (`SELECT ... FOR UPDATE`), jadi dua pasien yang menekan tombol bersamaan
+        tidak mungkin mendapat nomor yang sama.
+
+        Kirim `idempotencyKey` (atau header `Idempotency-Key`) kalau klien bisa mengulang
+        request saat sinyal jelek: request kedua mengembalikan booking yang sama,
+        bukan error duplikat.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: Alternatif dari `idempotencyKey` di body.
+          schema: { type: string, maxLength: 80 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAppointmentRequest" }
+      responses:
+        "201":
+          description: Booking dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Appointment" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `QUOTA_FULL` kuota habis, `DUPLICATE_BOOKING` sudah punya booking di slot ini,
+            `CONFLICT` jadwal atau dokter sedang tidak dibuka.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "422":
+          description: |
+            `DATE_IN_PAST` tanggal sudah lewat, `SCHEDULE_DATE_MISMATCH` dokter tidak praktik
+            pada hari tersebut.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/appointments/me:
+    get:
+      tags: [Appointment]
+      summary: Riwayat booking pasien sendiri
+      parameters:
+        - $ref: "#/components/parameters/StatusFilter"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar booking
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Appointment" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+
+  /api/v1/appointments/{appointmentId}:
+    get:
+      tags: [Appointment]
+      summary: Detail kunjungan
+      description: Pasien hanya boleh melihat miliknya, dokter hanya pasien di jadwalnya, admin semua.
+      parameters:
+        - $ref: "#/components/parameters/AppointmentId"
+      responses:
+        "200":
+          description: Detail kunjungan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Appointment" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/appointments/{appointmentId}/cancel:
+    patch:
+      tags: [Appointment]
+      summary: Batalkan booking sendiri (pasien)
+      description: Hanya boleh selama status masih `BOOKED`. Setelah check-in, pembatalan lewat petugas.
+      parameters:
+        - $ref: "#/components/parameters/AppointmentId"
+      responses:
+        "200":
+          description: Booking dibatalkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Appointment" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/InvalidStatus" }
+
+  /api/v1/schedules/{scheduleId}/queue:
+    get:
+      tags: [Appointment]
+      summary: Papan antrian satu jadwal
+      description: Dipakai layar ruang tunggu dan app pasien untuk tahu "sekarang nomor berapa".
+      parameters:
+        - { in: path, name: scheduleId, required: true, schema: { type: string, format: uuid } }
+        - in: query
+          name: date
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Papan antrian
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/QueueBoard" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/doctor/appointments:
+    get:
+      tags: [Appointment]
+      summary: Daftar pasien seorang dokter pada satu tanggal
+      parameters:
+        - in: query
+          name: date
+          description: Default hari ini.
+          schema: { type: string, format: date }
+        - $ref: "#/components/parameters/StatusFilter"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar kunjungan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Appointment" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/doctor/appointments/{appointmentId}/status:
+    patch:
+      tags: [Appointment]
+      summary: Ubah status kunjungan (dokter)
+      description: |
+        Mengikuti state machine: `BOOKED → CHECKED_IN → IN_PROGRESS → DONE`.
+        `DONE` hanya boleh setelah rekam medis ditulis.
+      parameters:
+        - $ref: "#/components/parameters/AppointmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [CHECKED_IN, IN_PROGRESS, DONE]
+      responses:
+        "200":
+          description: Status diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Appointment" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/InvalidStatus" }
+
+  /api/v1/doctor/appointments/{appointmentId}/medical-record:
+    post:
+      tags: [Medical Record]
+      summary: Tulis rekam medis (dokter)
+      description: Hanya boleh saat status kunjungan `IN_PROGRESS`, dan satu kunjungan punya satu rekam medis.
+      parameters:
+        - $ref: "#/components/parameters/AppointmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [diagnosis]
+              properties:
+                anamnesis: { type: string, maxLength: 2000, example: Batuk kering 3 hari, tanpa demam }
+                diagnosis: { type: string, maxLength: 255, example: ISPA }
+                icd10Code: { type: string, maxLength: 10, example: J06.9 }
+                notes: { type: string, maxLength: 2000 }
+      responses:
+        "201":
+          description: Rekam medis dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/MedicalRecord" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/InvalidStatus" }
+
+  /api/v1/doctor/appointments/{appointmentId}/prescription:
+    post:
+      tags: [Medical Record]
+      summary: Tulis resep untuk rekam medis kunjungan (dokter)
+      parameters:
+        - $ref: "#/components/parameters/AppointmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                notes: { type: string, maxLength: 500 }
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: object
+                    required: [medicineId, dosage, quantity]
+                    properties:
+                      medicineId: { type: string, format: uuid }
+                      dosage: { type: string, maxLength: 100, example: 3x1 sesudah makan }
+                      quantity: { type: integer, minimum: 1, maximum: 1000, example: 10 }
+                      instructions: { type: string, maxLength: 255 }
+      responses:
+        "201":
+          description: Resep dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Prescription" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InvalidStatus" }
+
+  /api/v1/medical-records/{recordId}:
+    get:
+      tags: [Medical Record]
+      summary: Baca rekam medis
+      description: Pasien pemilik, dokter yang menangani, dan admin yang boleh membaca.
+      parameters:
+        - { in: path, name: recordId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Rekam medis beserta resep
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/MedicalRecord" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/admin/appointments:
+    get:
+      tags: [Admin]
+      summary: Antrian semua dokter pada satu tanggal
+      parameters:
+        - { in: query, name: date, schema: { type: string, format: date } }
+        - { in: query, name: doctorId, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/StatusFilter"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar kunjungan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Appointment" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/admin/check-in:
+    post:
+      tags: [Admin]
+      summary: Check-in pasien dengan kode booking
+      description: Dipakai petugas pendaftaran dan kiosk. Hanya berlaku untuk booking hari ini.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, maxLength: 40, example: MDK-20261125-3F2A-007 }
+      responses:
+        "200":
+          description: Pasien masuk antrian
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Appointment" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InvalidStatus" }
+        "422":
+          description: Kode booking bukan untuk hari ini (`SCHEDULE_DATE_MISMATCH`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/admin/doctors:
+    get:
+      tags: [Admin]
+      summary: Daftar dokter termasuk yang nonaktif
+      parameters:
+        - { in: query, name: polyclinicId, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Daftar dokter
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Doctor" }
+                      meta: { $ref: "#/components/schemas/Meta" }
+    post:
+      tags: [Admin]
+      summary: Tambah dokter (sekaligus akun loginnya)
+      description: User dengan role `DOCTOR` dan profil dokter dibuat dalam satu transaksi.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, name, specialization, polyclinicId]
+              properties:
+                email: { type: string, format: email, example: dokter.baru@medikita.id }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                name: { type: string, maxLength: 100, example: dr. Sari Dewi }
+                specialization: { type: string, maxLength: 100, example: Spesialis Anak }
+                strNumber: { type: string, maxLength: 50, example: STR-0001-2024 }
+                polyclinicId: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Dokter dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Doctor" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409":
+          description: Email sudah dipakai
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/admin/doctors/{doctorId}:
+    put:
+      tags: [Admin]
+      summary: Ubah data dokter
+      parameters:
+        - $ref: "#/components/parameters/DoctorId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, specialization, polyclinicId]
+              properties:
+                name: { type: string, maxLength: 100 }
+                specialization: { type: string, maxLength: 100 }
+                strNumber: { type: string, maxLength: 50 }
+                polyclinicId: { type: string, format: uuid }
+                isActive: { type: boolean }
+      responses:
+        "200":
+          description: Dokter diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Doctor" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Admin]
+      summary: Nonaktifkan dokter
+      description: Soft delete lewat `isActive=false`; jadwalnya berhenti bisa dibooking, riwayat kunjungan tetap utuh.
+      parameters:
+        - $ref: "#/components/parameters/DoctorId"
+      responses:
+        "204":
+          description: Dokter dinonaktifkan (tanpa body)
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/admin/schedules:
+    get:
+      tags: [Admin]
+      summary: Jadwal praktik seorang dokter
+      parameters:
+        - { in: query, name: doctorId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Daftar jadwal
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Schedule" }
+    post:
+      tags: [Admin]
+      summary: Tambah jadwal praktik
+      description: Jam yang bertabrakan dengan jadwal lain dokter yang sama pada hari itu ditolak.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleRequest" }
+      responses:
+        "201":
+          description: Jadwal dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Schedule" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409":
+          description: Jam bertabrakan dengan jadwal lain (`CONFLICT`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/admin/schedules/{scheduleId}:
+    put:
+      tags: [Admin]
+      summary: Ubah jadwal praktik
+      parameters:
+        - { in: path, name: scheduleId, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleRequest" }
+      responses:
+        "200":
+          description: Jadwal diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Schedule" }
+        "409":
+          description: Jam bertabrakan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    delete:
+      tags: [Admin]
+      summary: Nonaktifkan jadwal praktik
+      parameters:
+        - { in: path, name: scheduleId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204":
+          description: Jadwal dinonaktifkan (tanpa body)
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Page:
+      in: query
+      name: page
+      description: Halaman, mulai dari 1.
+      schema: { type: integer, minimum: 1, default: 1 }
+    Size:
+      in: query
+      name: size
+      description: Jumlah baris per halaman; dibatasi maksimal 100.
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    StatusFilter:
+      in: query
+      name: status
+      schema:
+        type: string
+        enum: [BOOKED, CHECKED_IN, IN_PROGRESS, DONE, CANCELLED]
+    DoctorId:
+      in: path
+      name: doctorId
+      required: true
+      schema: { type: string, format: uuid }
+    AppointmentId:
+      in: path
+      name: appointmentId
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    ValidationError:
+      description: Isian tidak valid (`VALIDATION_ERROR`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+          example:
+            success: false
+            message: Ada isian yang belum benar
+            errors:
+              - field: email
+                code: VALIDATION_ERROR
+                message: Format email tidak valid
+    Unauthorized:
+      description: Token tidak ada, kedaluwarsa, atau salah jenis (`UNAUTHORIZED`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: Role tidak berhak atau data milik orang lain (`FORBIDDEN`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: Data tidak ditemukan (`NOT_FOUND`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    InvalidStatus:
+      description: Transisi status tidak diizinkan (`INVALID_STATUS_TRANSITION`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  schemas:
+    Envelope:
+      type: object
+      properties:
+        success: { type: boolean, example: true }
+        message: { type: string, example: Berhasil }
+        data: {}
+        meta: { $ref: "#/components/schemas/Meta" }
+
+    ErrorEnvelope:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        message: { type: string, example: Kuota jadwal ini sudah penuh }
+        errors:
+          type: array
+          items: { $ref: "#/components/schemas/FieldError" }
+
+    FieldError:
+      type: object
+      properties:
+        field: { type: string, example: date }
+        code:
+          type: string
+          enum:
+            - VALIDATION_ERROR
+            - UNAUTHORIZED
+            - FORBIDDEN
+            - NOT_FOUND
+            - CONFLICT
+            - QUOTA_FULL
+            - DUPLICATE_BOOKING
+            - INVALID_STATUS_TRANSITION
+            - SCHEDULE_DATE_MISMATCH
+            - DATE_IN_PAST
+            - TOO_MANY_REQUESTS
+            - INTERNAL_ERROR
+        message: { type: string }
+
+    Meta:
+      type: object
+      nullable: true
+      properties:
+        page: { type: integer, example: 1 }
+        size: { type: integer, example: 20 }
+        totalItems: { type: integer, format: int64, example: 42 }
+        totalPages: { type: integer, example: 3 }
+
+    HealthResponse:
+      type: object
+      properties:
+        success: { type: boolean }
+        message: { type: string, example: medikita-api siap }
+        data:
+          type: object
+          properties:
+            status: { type: string, example: ok }
+            database: { type: string, example: up }
+            cache: { type: string, example: up }
+
+    RegisterRequest:
+      type: object
+      required: [email, password, name, nik, birthDate, gender, phone]
+      properties:
+        email: { type: string, format: email, maxLength: 150, example: pasien@demo.id }
+        password: { type: string, minLength: 8, maxLength: 72, example: Demo12345! }
+        name: { type: string, maxLength: 100, example: Budi Santoso }
+        nik:
+          type: string
+          description: 16 digit angka.
+          pattern: "^[0-9]{16}$"
+          example: "3201010101010001"
+        birthDate: { type: string, format: date, example: "1995-05-17" }
+        gender: { type: string, enum: [MALE, FEMALE] }
+        phone: { type: string, minLength: 8, maxLength: 20, example: "081200000001" }
+        address: { type: string, maxLength: 255, example: Jl. Merdeka No. 1, Bandung }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: pasien@demo.id }
+        password: { type: string, example: Demo12345! }
+
+    TokenResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        tokenType: { type: string, example: Bearer }
+        expiresIn: { type: integer, format: int64, description: Umur access token dalam detik., example: 900 }
+        role: { type: string, enum: [PATIENT, DOCTOR, ADMIN] }
+
+    MeResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        email: { type: string, format: email }
+        role: { type: string, enum: [PATIENT, DOCTOR, ADMIN] }
+        name: { type: string }
+        patientId: { type: string, format: uuid, nullable: true }
+        doctorId: { type: string, format: uuid, nullable: true }
+        nik: { type: string }
+        phone: { type: string }
+        birthDate: { type: string, format: date }
+        address: { type: string }
+        polyclinic: { type: string, description: Hanya untuk role DOCTOR. }
+
+    Polyclinic:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: ANAK }
+        name: { type: string, example: Poliklinik Anak }
+        description: { type: string }
+
+    Doctor:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: dr. Sari Dewi }
+        specialization: { type: string, example: Spesialis Anak }
+        strNumber: { type: string, nullable: true }
+        isActive: { type: boolean }
+        polyclinic: { $ref: "#/components/schemas/Polyclinic" }
+
+    Schedule:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        doctorId: { type: string, format: uuid }
+        dayOfWeek: { type: integer, minimum: 1, maximum: 7, description: 1 = Senin ... 7 = Minggu., example: 3 }
+        dayName: { type: string, example: Rabu }
+        startTime: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$", example: "08:00" }
+        endTime: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$", example: "12:00" }
+        quota: { type: integer, example: 20 }
+        isActive: { type: boolean }
+
+    ScheduleRequest:
+      type: object
+      required: [doctorId, dayOfWeek, startTime, endTime, quota]
+      properties:
+        doctorId: { type: string, format: uuid }
+        dayOfWeek: { type: integer, minimum: 1, maximum: 7, example: 3 }
+        startTime: { type: string, example: "08:00" }
+        endTime: { type: string, example: "12:00" }
+        quota: { type: integer, minimum: 1, maximum: 200, example: 20 }
+        isActive: { type: boolean }
+
+    Availability:
+      allOf:
+        - $ref: "#/components/schemas/Schedule"
+        - type: object
+          properties:
+            date: { type: string, format: date, example: "2026-11-25" }
+            booked: { type: integer, example: 6 }
+            remainingQuota: { type: integer, example: 14 }
+
+    Medicine:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: OBT-0001 }
+        name: { type: string, example: Paracetamol 500 mg }
+        unit: { type: string, example: tablet }
+        stock: { type: integer, example: 1000 }
+
+    CreateAppointmentRequest:
+      type: object
+      required: [scheduleId, date]
+      properties:
+        scheduleId: { type: string, format: uuid }
+        date: { type: string, format: date, example: "2026-11-25" }
+        complaint: { type: string, maxLength: 500, example: Demam 2 hari }
+        idempotencyKey: { type: string, maxLength: 80, example: 9b1f-booking-ke-1 }
+
+    Appointment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code:
+          type: string
+          description: Kode booking yang dicetak di tiket dan dipindai di kiosk.
+          example: MDK-20261125-3F2A-007
+        date: { type: string, format: date }
+        queueNo: { type: integer, example: 7 }
+        status:
+          type: string
+          enum: [BOOKED, CHECKED_IN, IN_PROGRESS, DONE, CANCELLED]
+        statusLabel: { type: string, description: Label siap tampil dalam bahasa Indonesia., example: Terdaftar }
+        complaint: { type: string, nullable: true }
+        patient:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+        doctor:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            polyclinicName: { type: string }
+        schedule:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            startTime: { type: string, example: "08:00" }
+            endTime: { type: string, example: "12:00" }
+        createdAt: { type: string, format: date-time }
+
+    QueueBoard:
+      type: object
+      properties:
+        scheduleId: { type: string, format: uuid }
+        date: { type: string, format: date }
+        nowServing: { type: integer, description: 0 kalau belum ada yang diperiksa., example: 3 }
+        waiting:
+          type: array
+          description: Nomor antrian yang masih menunggu, terurut.
+          items: { type: integer }
+          example: [4, 5, 6]
+        done: { type: integer, example: 2 }
+        total: { type: integer, description: Seluruh booking aktif hari itu., example: 6 }
+
+    MedicalRecord:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        appointmentId: { type: string, format: uuid }
+        anamnesis: { type: string, nullable: true }
+        diagnosis: { type: string, example: ISPA }
+        icd10Code: { type: string, nullable: true, example: J06.9 }
+        notes: { type: string, nullable: true }
+        prescription: { $ref: "#/components/schemas/Prescription" }
+
+    Prescription:
+      type: object
+      nullable: true
+      properties:
+        id: { type: string, format: uuid }
+        notes: { type: string, nullable: true }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              medicine: { $ref: "#/components/schemas/Medicine" }
+              dosage: { type: string, example: 3x1 sesudah makan }
+              quantity: { type: integer, example: 10 }
+              instructions: { type: string, nullable: true }
