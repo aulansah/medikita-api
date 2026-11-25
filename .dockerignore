@@ -1,0 +1,14 @@
+.git
+.github
+bin
+.env
+.env.local
+coverage.out
+coverage.html
+*.test
+docs/interview
+README.md
+PROGRESS.md
+.idea
+.vscode
+.DS_Store

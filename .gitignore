@@ -1,0 +1,19 @@
+# binary hasil build
+bin/
+medikita-api
+
+# konfigurasi lokal (berisi password dan secret)
+.env
+.env.local
+*.env
+!.env.example
+
+# hasil test dan coverage
+coverage.out
+coverage.html
+*.test
+
+# editor dan OS
+.idea/
+.vscode/
+.DS_Store

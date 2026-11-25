@@ -1,0 +1,29 @@
+# Konfigurasi golangci-lint v2. Linter dipilih yang menangkap bug nyata
+# (error tak diperiksa, body HTTP tak ditutup, perbandingan error yang salah),
+# bukan sekadar selera gaya penulisan.
+version: "2"
+
+run:
+  build-tags:
+    - integration
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, dan unused sudah aktif secara default.
+  enable:
+    - bodyclose   # response body HTTP yang lupa ditutup
+    - errorlint   # == pada error yang seharusnya errors.Is
+    - unconvert
+    - whitespace
+  # misspell tidak dipakai: komentar di project ini berbahasa Indonesia dan status
+  # domain memakai ejaan "CANCELLED", jadi hasilnya penuh positif palsu.
+
+  exclusions:
+    rules:
+      # Test boleh lebih longgar: fake dan helper kadang mengabaikan error dengan sengaja.
+      - path: _test\.go
+        linters:
+          - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
