@@ -1,6 +1,7 @@
 # binary hasil build
 bin/
 medikita-api
+api
 
 # konfigurasi lokal (berisi password dan secret)
 .env
