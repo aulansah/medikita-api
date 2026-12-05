@@ -18,3 +18,6 @@ coverage.html
 .idea/
 .vscode/
 .DS_Store
+
+# override compose khusus mesin lokal (port host)
+docker-compose.override.yml
